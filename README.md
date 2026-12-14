@@ -4,7 +4,7 @@ This project models how a layered wall attenuates a 100 Hz engine tone traveling
 
 ## Where to start
 
-| File | What to look for |
+| File | Contents |
 |---|---|
 | [main.ipynb](main.ipynb) | The graded-foam study. Sections 1–3 define the model and examine the sparse Jacobian, stiffness, and stability. Section 4 checks the solver and compares it with a frequency-domain reference. Sections 5–7 report the design results, sweep foam thickness, and visualize the pressure wave. |
 | [exact_comparison.ipynb](exact_comparison.ipynb) | The constant-foam benchmark. It compares the same time-domain solver with a closed-form steady-state solution at two probes, then examines grid and time-step refinement. |
