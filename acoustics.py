@@ -18,13 +18,17 @@ P_REF = 20e-6            # reference pressure for dB SPL (Pa)
 # ---------------------------------------------------------------- materials
 # (density [kg/m^3], sound speed [m/s], damping [1/s] - DEPENDENT ON FREQUENCY)
 MATERIALS = { # AT 100 Hz
-    "air":      (1.204,  343.2,  0.05),   # ~20 °C, 1 atm; tiny atmospheric absorption at 100 Hz
+    "cruise_air":      (0.4,  298,  0.05),  
     "aluminum": (2700.0, 6400.0, 0.2),    # Bulk longitudinal wave; low structural loss (eta ~ 6e-4)
     "nomex":    (40.0,   450.0,  8.0),    # Lightweight honeycomb core; moderate damping (eta ~ 0.025)
     "foam":     (30.0,   180.0,  150.0),  # Open-cell acoustic foam; slowed effective wave speed + strong loss
+    "cabin_air": (0.99,  332,  0.05)
 }
-RHO_AIR, C_AIR, AIR_LOSS = MATERIALS["air"]
 
+RHO_CRUISE, C_CRUISE, LOSS_CRUISE = MATERIALS["cruise_air"]
+RHO_CABIN,  C_CABIN,  LOSS_CABIN  = MATERIALS["cabin_air"]
+Z_CRUISE = RHO_CRUISE * C_CRUISE
+Z_CABIN  = RHO_CABIN * C_CABIN
 
 def wall_with_foam(h):
     # The base wall with the foam layer h metres thick (aluminum skin in front, Nomex behind).
@@ -35,6 +39,16 @@ def wall_with_foam(h):
 
 WALL_LAYERS = wall_with_foam(0.049)
 
+def wall_extent(wall_layers):
+    if not wall_layers: return None
+    return min(s for s,_,_ in wall_layers), max(e for _,e,_ in wall_layers)
+
+def air_name(x, wall_layers=WALL_LAYERS):
+    ext = wall_extent(wall_layers)
+    return "cabin_air" if ext is not None and x >= ext[1] else "cruise_air"
+
+def end_speeds(wall_layers=WALL_LAYERS):          # no wall (uniform-air tests) -> cruise air at both ends
+    return C_CRUISE, (C_CABIN if wall_layers else C_CRUISE)
 
 def properties(material, u):
     """Local (density, speed, damping) at fractional depth u in a layer."""
@@ -53,12 +67,24 @@ def grid(n):
 
 
 def material_profile(xx, wall_layers=WALL_LAYERS):
-    # Pointwise rho, c, gamma at positions xx (air outside the layers).
-    xx = np.asarray(xx)
-    rho_, c_, g_ = (np.full(np.shape(xx), v, dtype=float) for v in MATERIALS["air"])
-    for s, e, m in wall_layers:
-        mask = (xx >= s) & (xx < e)
-        rho_[mask], c_[mask], g_[mask] = properties(m, (xx[mask] - s) / (e - s))
+    xx = np.asarray(xx, dtype=float)
+
+    ext = wall_extent(wall_layers)
+    x_back = np.inf if ext is None else ext[1]
+
+    rho_ = np.where(xx >= x_back,
+                    RHO_CABIN, RHO_CRUISE).astype(float)
+    c_ = np.where(xx >= x_back,
+                  C_CABIN, C_CRUISE).astype(float)
+    g_ = np.where(xx >= x_back,
+                  LOSS_CABIN, LOSS_CRUISE).astype(float)
+
+    for start, end, material in wall_layers:
+        mask = (xx >= start) & (xx < end)
+        u = (xx[mask] - start) / (end - start)
+
+        rho_[mask], c_[mask], g_[mask] = properties(material, u)
+
     return rho_, c_, g_
 
 
@@ -66,7 +92,7 @@ def layer_name_at(xj, wall_layers=WALL_LAYERS):
     for s, e, m in wall_layers:
         if s <= xj < e:
             return m
-    return "air"
+    return air_name(xj, wall_layers)
 
 
 # ---------------------------------------------------------------- the incident wave
@@ -99,8 +125,12 @@ points, weights = np.polynomial.legendre.leggauss(12)
 
 def cell_average(a, b, prop, wall_layers=WALL_LAYERS):
     """Integrate the requested coefficient, including partial cells and air gaps."""
-    air = prop(*MATERIALS["air"])
+    air = prop(*MATERIALS["cruise_air"])
     total = air * (b - a)
+    ext = wall_extent(wall_layers)
+    if ext is not None:
+        behind = np.maximum(0, b - np.maximum(a, ext[1]))
+        total = total + (prop(*MATERIALS["cabin_air"]) - air) * behind
     for start, end, material in wall_layers:
         left = np.maximum(a, start)
         width = np.maximum(0, np.minimum(b, end) - left)
@@ -139,9 +169,10 @@ def build_M(n, wall_layers=WALL_LAYERS):
     upper[0] *= 2.0                   # row 0: ghost value mirrors p_1, so the coupling is doubled
     lower[-1] *= 2.0                  # row n: same
     K = diags([lower, main, upper], [-1, 0, 1], format="csc")
-
-    d[0] += 2.0 * C_AIR / dx          # radiation through the two ends (from the ghost values)
-    d[-1] += 2.0 * C_AIR / dx
+    c_left, c_right = end_speeds(wall_layers)
+    d[0]  += 2.0 * c_left  / dx
+    d[-1] += 2.0 * c_right / dx
+    
     return bmat([[None, identity(n + 1)], [K, -diags(d)]], format="csc")
 
 
@@ -149,7 +180,7 @@ def g_vec(t, n, f_dot=f_inc_dot):
     # The vector g(t), length 2(n+1): the incident wave enters the v_0 row.
     dx = L / n
     g = np.zeros(2 * (n + 1))
-    g[n + 1] = 4.0 * C_AIR * f_dot(t) / dx
+    g[n + 1] = 4.0 * C_CRUISE * f_dot(t) / dx
     return g
 
 def wave_rhs(y, t, M, n):
@@ -219,26 +250,28 @@ def run_wall(wall_layers, n, dt, t_final=t_end):
     return bdf2_wave(M, lambda t: g_vec(t, n), np.zeros(2 * (n + 1)), t_final, dt)
 
 
-def transmission_loss(y, times, n, x_probe=1.5, n_periods=2):
-    # Transmission loss in dB from the cabin-side probe, using the last n_periods of the run.
-    x, dx = grid(n)
-    j = int(round(x_probe / dx))
+def tl_from_pressure_ratio(ratio, power=True):
+    tl = -20 * np.log10(ratio)
+    return tl + 10 * np.log10(Z_CABIN / Z_CRUISE) if power else tl
+
+def transmission_loss(y, times, n, x_probe=1.5, n_periods=2, power=True):
+    x, dx = grid(n); j = int(round(x_probe / dx))
     window = times >= times[-1] - n_periods / freq - 1e-12
-    return -20 * np.log10(fit_amplitude(times[window], y[window, j]) / A)
+    return tl_from_pressure_ratio(fit_amplitude(times[window], y[window, j]) / A, power)
 
 
 
 def harmonic_reference(wall=WALL_LAYERS, f=freq):
     """Numerical |R|, |T| at 0.5 and 1.5 m with the same radiating ends as BDF2."""
     w = 2 * np.pi * f
-    admittance = 1j * w / (RHO_AIR * C_AIR)
-    # Start with unit outgoing pressure at L. Integrate backwards, stopping at
-    # every interface to maintain continuity of pressure and flux q = p_x / rho.
-    state = np.array([1, -admittance])
+    admittance_left  = 1j * w / Z_CRUISE
+    admittance_right = 1j * w / (Z_CABIN if wall else Z_CRUISE)
+    state = np.array([1, -admittance_right])
     edges = sorted({0, 0.5, 1.5, L, *(x for a, b, _ in wall for x in (a, b))})
     pressure = {}
     for left, right in reversed(list(zip(edges, edges[1:]))):
-        layer = next(((a,b,m) for a,b,m in wall if a <= left and right <= b), (0,L,"air"))
+        layer = next(((a,b,m) for a,b,m in wall if a <= left and right <= b),
+             (0, L, air_name(0.5 * (left + right), wall)))
         start, end, material = layer
 
         def derivative(x, y):
@@ -254,8 +287,8 @@ def harmonic_reference(wall=WALL_LAYERS, f=freq):
         pressure[left] = state[0]
 
     # Enforce q(0) = i w (p(0) - 2) / (rho_air c_air) for unit incidence.
-    scale = 2 / (state[0] - state[1] / admittance)
-    incident = np.exp(-1j * w * 0.5 / C_AIR)
+    scale = 2 / (state[0] - state[1] / admittance_left)
+    incident = np.exp(-1j * w * 0.5 / C_CRUISE)
     return abs(scale * pressure[0.5] - incident), abs(scale * pressure[1.5])
 
 
@@ -271,9 +304,10 @@ def radau_snapshots(wall=WALL_LAYERS, n=N_BASE, times=None):
     )
     K = diags(1 / (interior * dx**2)) @ coupling
     boundary = sp.lil_matrix((n+1, n+1))
-    stencil = C_AIR * np.array([-3, 4, -1]) / (2 * dx)
-    boundary[0, :3] = stencil
-    boundary[-1, -3:] = stencil[::-1]
+    c_left, c_right = end_speeds(wall)
+    stencil = np.array([-3, 4, -1]) / (2 * dx)
+    boundary[0, :3]   = c_left  * stencil
+    boundary[-1, -3:] = c_right * stencil[::-1]
     velocity = sp.eye(n+1, n-1, k=-1)
     M = bmat([[boundary, velocity], [K, -diags(damping[1:-1])]], format="csc")
 
